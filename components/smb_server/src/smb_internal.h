@@ -52,6 +52,7 @@ typedef struct
   void *dir;
   uint64_t smb_file_id;
   int owner_socket;          //-- connection that opened this handle; scopes release_by_socket()
+  uint16_t tree_id;          //-- tree the handle was opened on; scopes release_by_tree()
   void *pipe_response;
   size_t pipe_response_length;
   size_t pipe_response_offset;
@@ -104,4 +105,6 @@ esp_err_t smb_session_lookup(
   uint64_t smb_file_id,
   smb_session_handle_t **handle);
 esp_err_t smb_session_release(uint64_t smb_file_id);
+esp_err_t smb_session_set_tree(uint64_t smb_file_id, uint16_t tree_id);
 void smb_session_release_by_socket(int owner_socket);
+void smb_session_release_by_tree(int owner_socket, uint16_t tree_id);

@@ -17,6 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # smb_server
 
+fileVersion: [1] - 27-11-2026 - 19:54
+
 SMB2/SMB3 file server component for ESP-IDF. It exposes an **already
 mounted** ESP-IDF VFS filesystem (LittleFS, FatFS, SD card, ...) as an SMB
 network share over TCP (port 445 by default).

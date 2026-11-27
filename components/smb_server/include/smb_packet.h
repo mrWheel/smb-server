@@ -78,8 +78,13 @@
 #define STATUS_DIRECTORY_NOT_EMPTY 0xc0000144
 #define STATUS_FILE_IS_A_DIRECTORY 0xc00000ba
 #define STATUS_NOT_A_DIRECTORY 0xc0000103
-#define STATUS_NOT_SUPPORTED 0xc00000bb
+//-- STATUS_NOT_SUPPORTED is 0xC0000272 (MS-ERREF 2.3.1). The value
+//-- 0xc00000bb (a typo next to STATUS_FILE_IS_A_DIRECTORY 0xc00000ba) is not
+//-- a documented status: unmapped statuses make the macOS SMB client fail
+//-- completion steps with "RPC struct is bad" (EREMOTE).
+#define STATUS_NOT_SUPPORTED 0xc0000272
 #define STATUS_NO_MORE_FILES 0x80000006
+#define STATUS_BUFFER_OVERFLOW 0x80000005
 #define STATUS_PENDING 0x00000103
 #define STATUS_CANCELLED 0xc0000120
 
@@ -89,10 +94,15 @@
 //-- SMB2 File Info Classes
 #define FileBasicInformation 4
 #define FileStandardInformation 5
-#define FileNetworkOpenInformation 34
+#define FileEaInformation 7
+#define FilePositionInformation 16
 #define FileAllInformation 18
+#define FileAllocationInformation 19
 #define FileDispositionInformation 13
 #define FileEndOfFileInformation 20
+#define FileStreamInformation 22
+#define FileNetworkOpenInformation 34
+#define FileAttributeTagInformation 35
 
 //-- SMB2 Query Directory File Info Classes
 #define FileIdBothDirectoryInformation 37

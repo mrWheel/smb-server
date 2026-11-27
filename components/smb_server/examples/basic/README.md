@@ -17,6 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Basic SMB share example
 
+fileVersion: [1] - 27-11-2026 - 19:54
+
 Self-contained example that mounts a LittleFS image, provisions WiFi with
 `michmich/esp-idf-wifi-provisioner`, advertises the share over mDNS as
 `esp-smb.local` (`_smb._tcp`, port 445) and starts `smb_server` exposing the

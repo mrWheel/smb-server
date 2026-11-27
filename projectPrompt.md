@@ -14,7 +14,7 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 -->
-fileVersion: [3] - 20-11-2026 - 11:43
+fileVersion: [6] - 27-11-2026 - 20:20
 
 # SMB Server — ESP32 Custom Implementation
 
@@ -151,20 +151,26 @@ on `esp_err.h`/std C headers so the public surface stays minimal.
 2. **SESSION_SETUP (0x01)** — guest-only, two-leg NTLMSSP handshake (no crypto)
 3. **LOGOFF (0x02)** — header-only success; frees this connection's handles/watches
 4. **TREE_CONNECT (0x03)** — disk share or `IPC$` (srvsvc pipe)
-5. **TREE_DISCONNECT (0x04)** — frees tree slot + this connection's handles/watches
+5. **TREE_DISCONNECT (0x04)** — frees tree slot + this tree's handles/watches
 6. **CREATE (0x05)** — open/create files, directories, `srvsvc` pipes; MxAc context
 7. **CLOSE (0x06)** — close handle, honour delete-pending
-8. **FLUSH (0x07)** — header-only `STATUS_SUCCESS`
+8. **FLUSH (0x07)** — `STATUS_SUCCESS` with the mandatory 4-byte body of
+   MS-SMB2 2.2.9 (StructureSize=4; macOS `cp` fsyncs and rejects a
+   header-only body with EBADRPC "RPC struct is bad")
 9. **READ (0x08)** — file data via `pread`-style offset read
 10. **WRITE (0x09)** — file data via `pwrite`-style offset write
-11. **LOCK (0x0a)** — always granted, header-only `STATUS_SUCCESS` (no enforcement)
+11. **LOCK (0x0a)** — always granted, `STATUS_SUCCESS` with the mandatory
+    4-byte body of MS-SMB2 2.2.30 (StructureSize=4; header-only bodies make
+    macOS fail with EBADRPC "RPC struct is bad"; no enforcement)
 12. **IOCTL (0x0b)** — `FSCTL_PIPE_TRANSCEIVE` (DCE/RPC); others well-formed NOT_SUPPORTED
 13. **CANCEL (0x0c)** — async cancel of a pending CHANGE_NOTIFY; no response, ever
 14. **ECHO (0x0d)** — 4-byte body success
 15. **QUERY_DIRECTORY (0x0e)** — `FileIdBothDirectoryInformation` listing
 16. **CHANGE_NOTIFY (0x0f)** — async directory watch (interim `STATUS_PENDING`)
-17. **QUERY_INFO (0x10)** — file info classes + `FileFsSizeInformation`
-18. **SET_INFO (0x11)** — disposition (delete-on-close), EOF (truncate), basic (no-op)
+17. **QUERY_INFO (0x10)** — file info classes + `FileFsSizeInformation` +
+    self-relative security descriptor (`info_type` SECURITY)
+18. **SET_INFO (0x11)** — disposition (delete-on-close), EOF (truncate), basic
+    and allocation (acknowledge-only)
 
 Any other command must be answered with a well-formed
 `STATUS_NOT_SUPPORTED` response — never a silent drop (a dropped command kills
@@ -215,11 +221,18 @@ Finder sessions with "Server connection interrupted").
 - CREATE (UTF-16LE path decode → containment check → open/create, delete-on-close
   flag, MxAc create-context), CLOSE (release-then-delete ordering), READ, WRITE
 - QUERY_INFO: `FileBasicInformation`, `FileStandardInformation`,
-  `FileNetworkOpenInformation`, `FileAllInformation`,
-  `FileFsSizeInformation` (static placeholder volume size)
+  `FileNetworkOpenInformation`, `FileAllInformation` (MS-FSCC 2.4.2 layout:
+  NetworkOpen + Standard + FileName), `FileEaInformation` (`EaSize=0`),
+  `FilePositionInformation` (0), `FileAllocationInformation` (4 KB roundup of
+  `st_size`), `FileAttributeTagInformation` (attrs + tag 0),
+  `FileStreamInformation` (single zeroed entry = no streams),
+  `FileFsSizeInformation` (static placeholder volume size), and a minimal
+  self-relative security descriptor (owner/group `S-1-1-0`) for
+  `info_type == SECURITY`
 - SET_INFO: `FileDispositionInformation`, `FileEndOfFileInformation`,
-  `FileBasicInformation` (acknowledge only)
-- FLUSH (header-only success), LOCK (always grant)
+  `FileBasicInformation` and `FileAllocationInformation` (acknowledge only)
+- FLUSH and LOCK (always grant) both carry the mandatory 4-byte
+  StructureSize=4 response bodies (MS-SMB2 2.2.9 / 2.2.30)
 - Path security: `..` traversal, drive letters, separators rejected; stay inside mount point
 - `errno` → NTSTATUS mapping (table below)
 
@@ -392,6 +405,12 @@ behaviour in `smb_protocol.c` / `smb_packet.c`.
   `Capabilities=0`, `MaxTransact/MaxRead/MaxWrite = SMB_SERVER_MAX_IO_SIZE`,
   `SystemTime = ServerStartTime = FILETIME(now)`,
   `SecurityBufferOffset = 64 + 64 = 128`, `SecurityBufferLength = 0`
+- **Never lower `SMB_SERVER_MAX_IO_SIZE` as a workaround** for large-WRITE
+  memory pressure: real clients already write at 64 KB, and the fix belongs
+  in the receive path — the per-connection request buffer grows on demand
+  into PSRAM via `heap_caps_realloc(..., MALLOC_CAP_SPIRAM)` (plain
+  `realloc()` fallback when PSRAM is absent; grow failures log the largest
+  free internal block and free PSRAM bytes)
 - **SMB1 preamble bridge:** when the payload signature is `ff 53 4d 42`, accept
   the request *only* if it is an SMB1 negotiate (`request[4] == 0x72`, dialect
   block at offset 35, length u16 at offset 33) whose dialect list contains a
@@ -512,10 +531,22 @@ behaviour in `smb_protocol.c` / `smb_packet.c`.
   `OutputBufferOffset = 64 + 8 = 72`, `OutputBufferLength = 24`
 - `info_type == SMB2_0_INFO_FILE` classes (from `stat`): `FileBasicInformation`
   (40 B), `FileStandardInformation` (24 B), `FileNetworkOpenInformation` (56 B),
-  `FileAllInformation` (100 B + UTF-16 name); other classes →
-  `STATUS_NOT_SUPPORTED`
+  `FileAllInformation` (MS-FSCC 2.4.2: NetworkOpen 56 + Standard 24 +
+  FileNameInformation `u32 length + UTF-16LE leaf name`; a Basic-first layout
+  makes macOS read EndOfFile 0), `FileEaInformation` (4 B, `EaSize=0`),
+  `FilePositionInformation` (8 B, 0), `FileAllocationInformation` (8 B,
+  `st_size` rounded up to 4 KB), `FileAttributeTagInformation` (8 B, attrs +
+  tag 0), `FileStreamInformation` (24 B zeroed single entry = no named
+  streams); other classes → `STATUS_NOT_SUPPORTED`
+- `info_type == SMB2_0_INFO_SECURITY`: a static 44-byte self-relative security
+  descriptor (MS-DTYP 2.4.6: `SE_SELF_RELATIVE | SE_OWNER_DEFAULTED |
+  SE_GROUP_DEFAULTED`, owner and group both `S-1-1-0`), `OutputBufferOffset
+  = 72`; requested too small → `STATUS_BUFFER_OVERFLOW`. A `NOT_SUPPORTED`
+  answer here aborts macOS `copyfile(3)` completion
 - FILETIME conversion: `(unix_seconds + 11644473600) * 10000000`
 - Any other `info_type` → `STATUS_NOT_SUPPORTED`
+- `STATUS_NOT_SUPPORTED` must be `0xC0000272` (MS-ERREF); undocumented status
+  values are mapped by the macOS client to EBADRPC "RPC struct is bad"
 
 ### Set Info (0x11)
 
@@ -523,8 +554,9 @@ behaviour in `smb_protocol.c` / `smb_packet.c`.
   read_only → `STATUS_ACCESS_DENIED`
 - `FileEndOfFileInformation`: `ftruncate` to the u64 value; read_only/dir/pipe →
   `STATUS_ACCESS_DENIED`
-- `FileBasicInformation`: acknowledge without applying (timestamps/attributes are
-  not persisted)
+- `FileBasicInformation` and `FileAllocationInformation`: acknowledge without
+  applying (timestamps/attributes/allocation are not persisted; macOS `cp`
+  sends allocation sizing during completion)
 - Success body **must** contain `StructureSize = 2` (2 bytes) — MS-SMB2 2.2.39.
   A zeroed SET_INFO response (the header helper's memset silently did this once)
   makes macOS report `fts_read: RPC struct is bad` on every `rm`
@@ -649,11 +681,14 @@ blocking `recv()`):
   free the slot
 - Cleanup: close of the watched handle frees its watch (by file id);
   TREE_DISCONNECT / LOGOFF / disconnect free this socket's watches
-- **Three accepted spec deviations:** (1) all matching watches fire on an event
-  instead of strict per-handle FIFO; (2) TREE_DISCONNECT cleanup is
-  connection-wide, not tree-scoped (slots don't track tree ids); (3) no
-  `CompletionFilter` bit-matching — any watched-path change fires regardless of
-  the requested filter
+- **Two accepted spec deviations:** (1) all matching watches fire on an event
+  instead of strict per-handle FIFO; (2) no `CompletionFilter` bit-matching —
+  any watched-path change fires regardless of the requested filter. (The
+  former third deviation — connection-wide TREE_DISCONNECT cleanup — is fixed:
+  handle slots now record `tree_id` and TREE_DISCONNECT releases only that
+  tree's handles/watches via `smb_session_release_by_tree()`; macOS keeps
+  `IPC$` and the disk tree on one TCP connection and disconnects `IPC$`
+  mid-copy, so the old connection-wide cleanup closed the copy's handles.)
 
 **CHANGE_NOTIFY invariants (do not reintroduce these two bugs):**
 1. A watch's "fired" state is the dedicated `bool fired` — **never** test
@@ -668,8 +703,11 @@ blocking `recv()`):
 ### Handle / session state
 
 - Handle table is global (24 slots) guarded by one mutex; every slot records
-  `owner_socket`. Single-handle release closes fd/DIR and frees pipe buffers;
-  `release_by_socket()` releases only that connection's handles; the global
+  `owner_socket` and `tree_id` (set at CREATE, pipes via
+  `smb_session_set_tree()`). Single-handle release closes fd/DIR and frees pipe
+  buffers; `release_by_socket()` releases only that connection's handles;
+  `release_by_tree()` releases only one tree's handles (used by TREE_DISCONNECT;
+  LOGOFF/disconnect still use `release_by_socket()`); the global
   reset runs once at server start before any client connects — a per-client
   TREE_DISCONNECT/LOGOFF must never call it (it would close every other client's
   open files)
@@ -797,11 +835,10 @@ third-party app outstanding — see Known Open Items).
 - `mount_smbfs` `ls -la` shows epoch timestamps (`Jan 1 1970`) — `st_mtime`
   reporting via the LittleFS VFS layer suspected; `smb_vfs_stat()` is a bare
   `stat()` passthrough — parked
-- Under sustained copy load a mid-WRITE framing desync can occur: a frame
-  announces fewer bytes than it carries and the next "NetBIOS header" is
-  actually file data (`ff ff ff ff`-style announcements). Diagnostics (type-byte
-  WARN, stalled-frame WARN + 16-byte dumps) are in place; root cause (client
-  abort vs. announced/actual mismatch) not yet identified
+- (resolved in 0.3.1) the mid-WRITE framing desync seen under sustained copy
+  load did not reproduce after the FLUSH/LOCK 4-byte response bodies and the
+  tree-scoped TREE_DISCONNECT cleanup; retest logs show clean multi-WRITE
+  copies with zero framing WARNs (the diagnostics stay in place)
 - CHANGE_NOTIFY end-to-end behaviour (interim PENDING, real create/delete
   notifications, disappearance of the CREATE/QUERY_DIRECTORY busy-poll pattern)
   implemented and build-verified, hardware retest pending

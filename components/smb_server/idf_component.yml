@@ -1,4 +1,4 @@
-version: "0.3.0"
+version: "0.3.1"
 license: "GPL-3.0-or-later"
 
 description: "SMB2/SMB3 server component for exposing an ESP-IDF VFS mount point"

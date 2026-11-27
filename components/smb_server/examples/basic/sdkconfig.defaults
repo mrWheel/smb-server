@@ -2,6 +2,15 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 
+# PSRAM: large SMB WRITE frames (up to the advertised 64 KB max_write_size)
+# need a request buffer that only fits in PSRAM once Wi-Fi, lwIP and the app
+# tasks occupy internal RAM. IGNORE_NOTFOUND keeps the example bootable on
+# boards that have no PSRAM (the buffer then stays in internal RAM).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
 CONFIG_SMB_SERVER_DEFAULT_SHARE_NAME="ESP32"
 CONFIG_SMB_SERVER_MAX_CLIENTS=4
 CONFIG_SMB_SERVER_TASK_STACK_SIZE=12288

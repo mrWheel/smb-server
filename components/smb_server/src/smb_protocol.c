@@ -28,6 +28,7 @@
 #include <stddef.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -150,6 +151,7 @@ typedef struct
   bool in_use;
   int socket;
   uint64_t file_id;
+  uint16_t tree_id;            //-- tree the watched handle belongs to; scopes release_by_tree
   char watched_path[SMB_SERVER_PATH_MAX];
   bool watch_tree;
   uint32_t completion_filter;
@@ -205,7 +207,7 @@ static void smb_protocol_split_parent_and_name(
 
 //-- Registers a new pending watch; returns ESP_ERR_NO_MEM if the table is full.
 static esp_err_t smb_protocol_notify_register(
-  int socket, uint64_t file_id, const char *watched_path, bool watch_tree,
+  int socket, uint64_t file_id, uint16_t tree_id, const char *watched_path, bool watch_tree,
   uint32_t completion_filter, uint64_t message_id, uint64_t session_id, uint64_t *async_id_out)
 {
   SemaphoreHandle_t mutex = smb_protocol_notify_get_mutex();
@@ -226,6 +228,7 @@ static esp_err_t smb_protocol_notify_register(
     watch->in_use = true;
     watch->socket = socket;
     watch->file_id = file_id;
+    watch->tree_id = tree_id;
     strlcpy(watch->watched_path, watched_path, sizeof(watch->watched_path));
     watch->watch_tree = watch_tree;
     watch->completion_filter = completion_filter;
@@ -332,7 +335,7 @@ static void smb_protocol_notify_release_by_file_id(uint64_t file_id)
   xSemaphoreGive(mutex);
 }
 
-//-- Frees every watch owned by a connection (disconnect/TREE_DISCONNECT/LOGOFF cleanup).
+//-- Frees every watch owned by a connection (disconnect/LOGOFF cleanup).
 static void smb_protocol_notify_release_by_socket(int socket)
 {
   SemaphoreHandle_t mutex = smb_protocol_notify_get_mutex();
@@ -344,6 +347,30 @@ static void smb_protocol_notify_release_by_socket(int socket)
   for (size_t index = 0; index < SMB_SERVER_MAX_NOTIFY_WATCHES; index++)
   {
     if (s_notify_watches[index].in_use && s_notify_watches[index].socket == socket)
+    {
+      memset(&s_notify_watches[index], 0, sizeof(s_notify_watches[index]));
+    }
+  }
+
+  xSemaphoreGive(mutex);
+}
+
+//-- Frees every watch of a connection that was registered on one tree
+//-- (TREE_DISCONNECT cleanup: a socket can carry several trees - only the
+//-- disconnected tree's watches may go, otherwise closing IPC$ would drop
+//-- the disk share's pending CHANGE_NOTIFY watches too).
+static void smb_protocol_notify_release_by_tree(int socket, uint16_t tree_id)
+{
+  SemaphoreHandle_t mutex = smb_protocol_notify_get_mutex();
+  if (mutex == NULL || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
+
+  for (size_t index = 0; index < SMB_SERVER_MAX_NOTIFY_WATCHES; index++)
+  {
+    if (s_notify_watches[index].in_use && s_notify_watches[index].socket == socket &&
+        s_notify_watches[index].tree_id == tree_id)
     {
       memset(&s_notify_watches[index], 0, sizeof(s_notify_watches[index]));
     }
@@ -422,6 +449,7 @@ static int smb_protocol_build_header_response(
   header.tree_id = ctx->last_request_header.tree_id;
   header.session_id = ctx->last_request_header.session_id;
   smb2_build_header(response, response_capacity, &header);
+  ESP_LOGI(TAG, "Response: cmd=0x%02x status=0x%08x body=%zu bytes", header.command, status, body_length);
   memset(response + SMB2_HEADER_SIZE, 0, body_length);
   if (status != STATUS_SUCCESS)
   {
@@ -610,6 +638,7 @@ static int smb_protocol_handle_create(
     {
       smb_protocol_append_mxac_context(response + SMB2_HEADER_SIZE, 88);
     }
+    smb_session_set_tree(smb_file_id, ctx->last_request_header.tree_id);
     ESP_LOGI(TAG, "CREATE srvsvc pipe: file_id=%llu", smb_file_id);
     return 0;
   }
@@ -617,9 +646,11 @@ static int smb_protocol_handle_create(
   char path[SMB_SERVER_PATH_MAX];
   if (smb_path_resolve(g_smb_server_state.mount_point, smb_name, path, sizeof(path)) != ESP_OK)
   {
+    ESP_LOGW(TAG, "CREATE rejected path='%s'", smb_name);
     return smb_protocol_build_header_response(ctx, response, response_capacity,
       STATUS_ACCESS_DENIED, 0, response_length);
   }
+  ESP_LOGI(TAG, "CREATE: path='%s' disposition=%lu", path, (unsigned long)disposition);
 
   bool directory_requested = (options & FILE_DIRECTORY_FILE) != 0;
   struct stat st = {0};
@@ -719,12 +750,17 @@ static int smb_protocol_handle_create(
     return smb_protocol_build_header_response(ctx, response, response_capacity, status, 0, response_length);
   }
 
-  if (options & FILE_DELETE_ON_CLOSE)
   {
     smb_session_handle_t *handle = NULL;
     if (smb_session_lookup(smb_file_id, &handle) == ESP_OK)
     {
-      handle->delete_pending = true;
+      //-- Remember the owning tree so TREE_DISCONNECT can scope its cleanup
+      //-- to that tree only (one TCP connection can carry IPC$ + disk share).
+      handle->tree_id = ctx->last_request_header.tree_id;
+      if (options & FILE_DELETE_ON_CLOSE)
+      {
+        handle->delete_pending = true;
+      }
     }
   }
 
@@ -746,6 +782,8 @@ static int smb_protocol_handle_create(
   {
     smb_protocol_append_mxac_context(response + SMB2_HEADER_SIZE, 88);
   }
+  ESP_LOGI(TAG, "CREATE ok: file_id=%llu action=%u path='%s'",
+    (unsigned long long)smb_file_id, (unsigned)create_action, path);
   return 0;
 }
 
@@ -766,10 +804,12 @@ static int smb_protocol_handle_close(
   bool have_stat = false;
   if (smb_session_lookup(file_id, &handle) != ESP_OK)
   {
+    ESP_LOGW(TAG, "CLOSE: unknown file_id=%llu", (unsigned long long)file_id);
     status = STATUS_INVALID_PARAMETER;
   }
   else
   {
+    ESP_LOGI(TAG, "CLOSE: release file_id=%llu path='%s'", (unsigned long long)file_id, handle->path);
     //-- Capture attributes before releasing the handle; macOS's kernel client
     //-- rejects a CLOSE response with all-zero attributes ("did not return
     //-- close attributes") and logs a "Bad SMB 2/3 Server" kernel error.
@@ -882,10 +922,17 @@ static int smb_protocol_handle_write(
   if (smb_protocol_variable_data(request, request_length, data_offset, data_length, &data) != 0) return -EINVAL;
   smb_session_handle_t *handle = NULL;
   if (smb_session_lookup(smb_protocol_get_file_id(req->file_id), &handle) != ESP_OK)
+  {
+    ESP_LOGW(TAG, "WRITE: unknown file_id=%llu", (unsigned long long)smb_protocol_get_file_id(req->file_id));
     return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_INVALID_PARAMETER, 0, response_length);
+  }
   if (g_smb_server_state.config.read_only) return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_ACCESS_DENIED, 0, response_length);
   if (handle->is_directory || handle->is_pipe) return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_FILE_IS_A_DIRECTORY, 0, response_length);
   ssize_t written = smb_vfs_pwrite(handle->fd, data, data_length, (off_t)smb2_get_u64_le((const uint8_t *)&req->offset));
+  ESP_LOGI(TAG, "WRITE: path='%s' offset=%llu length=%lu written=%d",
+    handle->path,
+    (unsigned long long)smb2_get_u64_le((const uint8_t *)&req->offset),
+    (unsigned long)data_length, (int)written);
   if (written < 0) return smb_protocol_build_header_response(ctx, response, response_capacity, smb_protocol_status_from_errno(errno), 0, response_length);
   if (smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_SUCCESS, 16, response_length) != 0) return -ENOMEM;
   smb2_put_u16_le(response + SMB2_HEADER_SIZE, 17);
@@ -905,7 +952,6 @@ static size_t smb_protocol_fill_file_info(
   uint64_t write_time = smb_protocol_filetime(st->st_mtime);
   uint64_t size = (uint64_t)st->st_size;
   uint32_t attributes = S_ISDIR(st->st_mode) ? 0x10 : 0x80;
-  size_t name_length = strlen(path) * 2;
 
   if (info_class == FileBasicInformation)
   {
@@ -939,18 +985,65 @@ static size_t smb_protocol_fill_file_info(
     smb2_put_u32_le(output + 48, attributes);
     return 56;
   }
+  if (info_class == FileEaInformation)
+  {
+    if (capacity < 4) return 0;
+    smb2_put_u32_le(output, 0);  //-- EaSize = 0 (no extended attributes)
+    return 4;
+  }
+  if (info_class == FilePositionInformation)
+  {
+    if (capacity < 8) return 0;
+    smb2_put_u64_le(output, 0);  //-- CurrentByteOffset (positionless I/O)
+    return 8;
+  }
+  if (info_class == FileAllocationInformation)
+  {
+    if (capacity < 8) return 0;
+    //-- Same 4 KB rounding as the QUERY_DIRECTORY entries report.
+    uint64_t allocation = ((uint64_t)st->st_size + 4095u) & ~4095ull;
+    smb2_put_u64_le(output, allocation);
+    return 8;
+  }
+  if (info_class == FileAttributeTagInformation)
+  {
+    if (capacity < 8) return 0;
+    smb2_put_u32_le(output, attributes);
+    smb2_put_u32_le(output + 4, 0);  //-- ReparseTag = 0 (no reparse points)
+    return 8;
+  }
+  if (info_class == FileStreamInformation)
+  {
+    //-- MS-FSCC 2.4.26: a single zeroed FILE_STREAM_INFORMATION entry
+    //-- (StreamNameLength = 0) advertises "no named streams" to the client.
+    if (capacity < 24) return 0;
+    memset(output, 0, 24);
+    return 24;
+  }
   if (info_class == FileAllInformation)
   {
-    if (capacity < 100 + name_length) return 0;
-    size_t basic_length = smb_protocol_fill_file_info(output, capacity, FileBasicInformation, st, path);
-    smb_protocol_fill_file_info(output + basic_length, capacity - basic_length, FileStandardInformation, st, path);
-    memset(output + 64, 0, 36);
-    smb2_put_u32_le(output + 96, (uint32_t)name_length);
-    for (size_t index = 0; index < strlen(path); index++)
+    //-- MS-FSCC 2.4.2 FILE_ALL_INFORMATION = FileNetworkOpenInformation (56)
+    //-- + FileStandardInformation (24) + FileNameInformation (u32 length +
+    //-- UTF-16LE name, no null terminator). A Basic-Information-first layout
+    //-- made the macOS client read FileAttributes as AllocationSize and
+    //-- EndOfFile 0, which fails its post-copy verification.
+    size_t network_length = smb_protocol_fill_file_info(output, capacity, FileNetworkOpenInformation, st, path);
+    if (network_length == 0) return 0;
+    size_t standard_length = smb_protocol_fill_file_info(output + network_length, capacity - network_length, FileStandardInformation, st, path);
+    if (standard_length == 0) return 0;
+    size_t name_base = network_length + standard_length;  //-- FileNameInformation starts at 80
+    const char *leaf = strrchr(path, '/');
+    leaf = (leaf != NULL) ? leaf + 1 : path;
+    size_t name_characters = strlen(leaf);
+    size_t name_bytes = name_characters * 2;
+    if (capacity < name_base + 4 + name_bytes) return 0;
+    smb2_put_u32_le(output + name_base, (uint32_t)name_bytes);
+    for (size_t index = 0; index < name_characters; index++)
     {
-      output[100 + index * 2] = (uint8_t)path[index];
+      output[name_base + 4 + index * 2] = (uint8_t)leaf[index];
+      output[name_base + 5 + index * 2] = 0;  //-- BMP: high byte of each UTF-16LE unit
     }
-    return 100 + name_length;
+    return name_base + 4 + name_bytes;
   }
 
   return 0;
@@ -965,6 +1058,42 @@ static int smb_protocol_handle_query_info(
   uint8_t info_type = req->info_type;
   uint8_t info_class = req->file_info_class;
   ESP_LOGI(TAG, "QUERY_INFO: info_type=0x%02x, info_class=%u", info_type, info_class);
+  if (info_type == SMB2_0_INFO_SECURITY)
+  {
+    //-- The guest server stores no descriptors; answering a security query
+    //-- with STATUS_NOT_SUPPORTED makes macOS copyfile(3) abort its
+    //-- completion step ("fcopyfile failed: RPC struct is bad"). Return the
+    //-- smallest valid self-relative security descriptor (MS-DTYP 2.4.6):
+    //-- SE_SELF_RELATIVE | SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED, owner and
+    //-- group both the World (Everyone) SID S-1-1-0, no SACL, no DACL.
+    static const uint8_t self_relative_sd[] =
+    {
+      0x01, 0x00, 0x03, 0x80,                               //-- Revision, Sbz1, Control
+      0x14, 0x00, 0x00, 0x00,                               //-- OwnerOffset = 20
+      0x20, 0x00, 0x00, 0x00,                               //-- GroupOffset = 32
+      0x00, 0x00, 0x00, 0x00,                               //-- SaclOffset = 0
+      0x00, 0x00, 0x00, 0x00,                               //-- DaclOffset = 0
+      0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,       //-- Owner SID S-1-1-0 (12 bytes)
+      0x00, 0x00, 0x00, 0x00,
+      0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,       //-- Group SID S-1-1-0 (12 bytes)
+      0x00, 0x00, 0x00, 0x00
+    };
+    uint32_t requested = smb2_get_u32_le((const uint8_t *)&req->output_buffer_length);
+    size_t capacity = response_capacity - SMB2_HEADER_SIZE - 8;
+    if (requested < capacity) capacity = requested;
+    if (capacity < sizeof(self_relative_sd))
+      return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_BUFFER_OVERFLOW, 0, response_length);
+    memcpy(response + SMB2_HEADER_SIZE + 8, self_relative_sd, sizeof(self_relative_sd));
+    //-- body_length=0: the descriptor is already written above; passing the
+    //-- real body length here would make smb_protocol_build_header_response()
+    //-- memset() that region back to zero right after we filled it.
+    if (smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_SUCCESS, 0, response_length) != 0) return -ENOMEM;
+    smb2_put_u16_le(response + SMB2_HEADER_SIZE, 9);
+    smb2_put_u16_le(response + SMB2_HEADER_SIZE + 2, SMB2_HEADER_SIZE + 8);
+    smb2_put_u32_le(response + SMB2_HEADER_SIZE + 4, (uint32_t)sizeof(self_relative_sd));
+    *response_length = SMB2_HEADER_SIZE + 8 + sizeof(self_relative_sd);
+    return 0;
+  }
   if (info_type == SMB2_0_INFO_FILESYSTEM)
   {
     if (info_class != FileFsSizeInformation)
@@ -1020,9 +1149,13 @@ static int smb_protocol_handle_set_info(
 {
   if (request_length < sizeof(smb2_set_info_request_t)) return -EINVAL;
   const smb2_set_info_request_t *req = (const smb2_set_info_request_t *)request;
+  ESP_LOGI(TAG, "SET_INFO: info_type=0x%02x, info_class=%u", req->info_type, req->file_info_class);
   smb_session_handle_t *handle = NULL;
   if (smb_session_lookup(smb_protocol_get_file_id(req->file_id), &handle) != ESP_OK)
+  {
+    ESP_LOGW(TAG, "SET_INFO: unknown file_id=%llu", (unsigned long long)smb_protocol_get_file_id(req->file_id));
     return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_INVALID_PARAMETER, 0, response_length);
+  }
   uint16_t buffer_offset = smb2_get_u16_le((const uint8_t *)&req->buffer_offset);
   uint32_t buffer_length = smb2_get_u32_le((const uint8_t *)&req->buffer_length);
   const uint8_t *buffer = NULL;
@@ -1049,6 +1182,12 @@ static int smb_protocol_handle_set_info(
   else if (req->file_info_class == FileBasicInformation)
   {
     ESP_LOGD(TAG, "FileBasicInformation acknowledged for '%s'", handle->path);
+  }
+  else if (req->file_info_class == FileAllocationInformation)
+  {
+    //-- Allocation size is managed internally by the VFS filesystem;
+    //-- acknowledge like FileBasicInformation (value is not persisted).
+    ESP_LOGD(TAG, "FileAllocationInformation acknowledged for '%s'", handle->path);
   }
   else
   {
@@ -1092,7 +1231,7 @@ static int smb_protocol_handle_change_notify(
 
   uint64_t async_id = 0;
   esp_err_t register_result = smb_protocol_notify_register(
-    ctx->socket, smb_protocol_get_file_id(req->file_id), watched_path,
+    ctx->socket, smb_protocol_get_file_id(req->file_id), handle->tree_id, watched_path,
     (flags & SMB2_WATCH_TREE) != 0, completion_filter,
     ctx->last_request_header.message_id, ctx->last_request_header.session_id, &async_id);
 
@@ -2134,6 +2273,8 @@ static int smb_protocol_process_request(
     uint8_t *sub_response = response + write_offset;
     size_t sub_response_capacity = (response_capacity > write_offset) ? (response_capacity - write_offset) : 0;
     size_t sub_response_length = 0;
+    uint16_t cleanup_tree_id = 0;
+    bool cleanup_scoped_to_tree = false;
 
     switch (ctx->last_request_header.command)
     {
@@ -2158,18 +2299,16 @@ static int smb_protocol_process_request(
         break;
 
       case SMB2_FLUSH:
-        ESP_LOGI(TAG, "Command 0x%02x: FLUSH (header-only success)", ctx->last_request_header.command);
+        //-- MS-SMB2 2.2.9: the FLUSH response carries a 4-byte body
+        //-- (StructureSize = 4 + Reserved = 0). A header-only response makes
+        //-- the macOS kernel decoder fail with EBADRPC, which surfaces as
+        //-- "fcopyfile failed: RPC struct is bad" when cp fsyncs after a copy.
+        ESP_LOGI(TAG, "Command 0x%02x: FLUSH", ctx->last_request_header.command);
+        result = smb_protocol_build_header_response(ctx, sub_response, sub_response_capacity,
+          STATUS_SUCCESS, 4, &sub_response_length);
+        if (result == 0)
         {
-          smb2_header_t *resp_header = (smb2_header_t *)sub_response;
-          memset(resp_header, 0, sizeof(*resp_header));
-          resp_header->signature = SMB2_SIGNATURE;
-          resp_header->structure_size = SMB2_HEADER_SIZE;
-          resp_header->command = ctx->last_request_header.command;
-          resp_header->flags = SMB2_FLAGS_SERVER_TO_REDIR;
-          resp_header->status = STATUS_SUCCESS;
-          resp_header->message_id = ctx->last_request_header.message_id;
-          resp_header->credit_requested = smb_protocol_grant_credits(ctx);
-          sub_response_length = SMB2_HEADER_SIZE;
+          smb2_put_u16_le(sub_response + SMB2_HEADER_SIZE, 4);
         }
         break;
 
@@ -2184,7 +2323,15 @@ static int smb_protocol_process_request(
         //-- STATUS_NOT_SUPPORTED the default case would return.
         ESP_LOGI(TAG, "Command 0x%02x: LOCK (always granted)", ctx->last_request_header.command);
         result = smb_protocol_build_header_response(ctx, sub_response, sub_response_capacity,
-          STATUS_SUCCESS, 0, &sub_response_length);
+          STATUS_SUCCESS, 4, &sub_response_length);
+        if (result == 0)
+        {
+          //-- MS-SMB2 2.2.30: the LOCK response carries a 4-byte body
+          //-- (StructureSize = 4 + Reserved = 0); a header-only response is
+          //-- rejected by the macOS kernel decoder with EBADRPC
+          //-- ("fcopyfile failed: RPC struct is bad").
+          smb2_put_u16_le(sub_response + SMB2_HEADER_SIZE, 4);
+        }
         break;
 
       case SMB2_READ:
@@ -2241,6 +2388,8 @@ static int smb_protocol_process_request(
         {
           tree->in_use = false;
         }
+        cleanup_tree_id = ctx->last_request_header.tree_id;
+        cleanup_scoped_to_tree = true;
         ESP_LOGI(TAG, "Tree Disconnect: tree_id=%u closed", ctx->last_request_header.tree_id);
         [[fallthrough]];  //-- LOGOFF and TREE_DISCONNECT build the same header-only success response below.
       }
@@ -2249,13 +2398,25 @@ static int smb_protocol_process_request(
         //-- LOGOFF ends the session; a later SESSION_SETUP on this same TCP
         //-- connection is a brand-new leg-1 negotiate, not a continuation.
         ctx->session_setup_started = false;
-        //-- Slots don't track tree_id, so TREE_DISCONNECT (which falls through
-        //-- to here) frees ALL of this connection's open handles and pending
-        //-- watches, not just ones on the disconnected tree (accepted
-        //-- deviation; only matters with two disk trees open at once). Scoped
-        //-- to this connection's socket so other clients' handles are untouched.
-        smb_session_release_by_socket(ctx->socket);
-        smb_protocol_notify_release_by_socket(ctx->socket);
+        //-- A single TCP connection can carry several trees at once: the
+        //-- macOS kernel client keeps IPC$ and the disk share open on one
+        //-- socket and disconnects IPC$ mid-copy. TREE_DISCONNECT (which
+        //-- falls through to here) must therefore free only the handles and
+        //-- watches opened on the disconnected tree - freeing the whole
+        //-- connection's state killed open file handles and made copyfile
+        //-- fail. LOGOFF (and the socket-disconnect path) still release
+        //-- everything this connection owns. Scoped to this connection's
+        //-- socket so other clients' handles are untouched.
+        if (cleanup_scoped_to_tree)
+        {
+          smb_session_release_by_tree(ctx->socket, cleanup_tree_id);
+          smb_protocol_notify_release_by_tree(ctx->socket, cleanup_tree_id);
+        }
+        else
+        {
+          smb_session_release_by_socket(ctx->socket);
+          smb_protocol_notify_release_by_socket(ctx->socket);
+        }
         {
           smb2_header_t *resp_header = (smb2_header_t *)sub_response;
           memset(resp_header, 0, sizeof(*resp_header));
@@ -2447,6 +2608,34 @@ static void smb_protocol_log_frame_prefix(const uint8_t *data, size_t length)
     (length > 14) ? data[14] : 0, (length > 15) ? data[15] : 0);
 }
 
+//-- Grow the per-connection request buffer to hold one full announced NetBIOS
+//-- frame. A WRITE frame carries up to the max_write_size advertised in the
+//-- Negotiate response (64 KB of data on top of the headers), and plain
+//-- realloc() can only ever move a block within internal RAM: on a running
+//-- system (Wi-Fi, lwIP, web server) no contiguous 64 KB internal block
+//-- survives, so growing a healthy upload used to fail with
+//-- "Failed to grow request buffer". Grown buffers therefore migrate to
+//-- PSRAM on targets that have one (heap_caps_realloc() moves a malloc'd
+//-- block between heaps); the small initial buffers stay in fast internal
+//-- RAM. Falls back to plain realloc() when PSRAM is absent or exhausted.
+//-- Returns the grown pointer, or NULL when no heap can hold the frame -
+//-- the original block stays valid and freeable in that case.
+static uint8_t *smb_protocol_grow_request_buffer(uint8_t *request_buffer, size_t frame_capacity)
+{
+  uint8_t *grown = NULL;
+
+  #if CONFIG_SPIRAM
+  grown = heap_caps_realloc(request_buffer, frame_capacity, MALLOC_CAP_SPIRAM);
+  #endif
+
+  if (grown == NULL)
+  {
+    grown = realloc(request_buffer, frame_capacity);
+  }
+
+  return grown;
+}
+
 static void smb_protocol_client_handler(void *arg)
 {
   int client_socket = (intptr_t)arg;
@@ -2526,10 +2715,13 @@ static void smb_protocol_client_handler(void *arg)
             frame_capacity, SMB_SERVER_MAX_REQUEST_FRAME);
           break;
         }
-        uint8_t *grown = realloc(request_buffer, frame_capacity);
+        uint8_t *grown = smb_protocol_grow_request_buffer(request_buffer, frame_capacity);
         if (grown == NULL)
         {
-          ESP_LOGE(TAG, "Failed to grow request buffer to %zu bytes; disconnecting", frame_capacity);
+          ESP_LOGE(TAG, "Failed to grow request buffer to %zu bytes (largest internal block %u bytes, PSRAM free %u bytes); disconnecting",
+            frame_capacity,
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
           break;
         }
         request_buffer = grown;

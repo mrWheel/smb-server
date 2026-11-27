@@ -17,24 +17,54 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Changelog
 
-fileVersion: [2] - 20-11-2026 - 11:18
+fileVersion: [6] - 27-11-2026 - 19:54
 
-## Unreleased
+## [0.3.1] - 27-11-2026
 
+- `smb_server`: fixed the `Failed to grow request buffer` disconnect that
+  survived the grow-on-demand fix — growth used plain `realloc()`, which
+  only allocates within internal RAM, and no contiguous 64 KB internal
+  block survives next to Wi-Fi, lwIP and the app tasks, so large uploads
+  were still disconnected in a retry loop. Grown request buffers now
+  migrate to PSRAM via `heap_caps_realloc()` (internal fallback); grow
+  failures log the largest free internal block and free PSRAM bytes.
 - `smb_server`: fixed a forced disconnect during file uploads — the
   receive loop now grows the per-connection request buffer to the
   announced NetBIOS frame size (clients send up to the advertised
   64 KB `max_write_size` WRITE requests in one frame) instead of
   disconnecting with `NetBIOS frame exceeds buffer size`.
-- `smb_server`: always-grant `SMB2_LOCK` (0x0a) with a header-only
-  success response instead of `STATUS_NOT_SUPPORTED`.
+- `smb_server`: always-grant `SMB2_LOCK` (0x0a) with a success response
+  instead of `STATUS_NOT_SUPPORTED`.
+- `smb_server`: fixed `cp` exiting 1 with `fcopyfile failed: RPC struct is
+  bad` on macOS — the FLUSH and LOCK responses now carry the 4-byte body
+  MS-SMB2 2.2.9/2.2.30 require (header-only bodies make the macOS kernel
+  decoder return EBADRPC; only `cp` fsyncs, so `cat`/`dd` never hit it).
+- `smb_server`: corrected `STATUS_NOT_SUPPORTED` to `0xC0000272`
+  (MS-ERREF 2.3.1); `0xC00000BB` is not a documented status and macOS
+  treats it like a malformed response.
+- `smb_server`: `FILE_ALL_INFORMATION` now follows MS-FSCC 2.4.2
+  (NetworkOpen + Standard + FileName) instead of a Basic-first layout
+  that made macOS read EndOfFile 0.
+- `smb_server`: FileEa/Position/Allocation/AttributeTag/Stream info
+  classes and a minimal self-relative security descriptor are answered
+  spec-correctly instead of `STATUS_NOT_SUPPORTED`.
+- `smb_server`: `TREE_DISCONNECT` releases only the handles of the
+  disconnected tree (handles track their tree id); macOS keeps `IPC$` and
+  the disk share on one connection and disconnected `IPC$` mid-copy.
 - `smb_server`: added framing-desync diagnostics (hex dump of the
   offending frame on oversized/ill-typed NetBIOS frames and on stalled
-  partial frames); a mid-WRITE-stream desync is currently open and
-  awaiting a retest log.
+  partial frames). The mid-WRITE-stream desync seen during earlier
+  testing did not reproduce after the FLUSH/LOCK response-body and
+  tree-scoped TREE_DISCONNECT fixes — the acceptance copies complete
+  with zero framing warnings.
 - Example app: the verbosity tweak is a `__attribute__((constructor))`
   that silences `smb_protocol`/`smb_packet` before `app_main()` (bare
   `esp_log_level_set` calls at file scope do not compile).
+- Example app: octal 80 MHz PSRAM enabled with
+  `CONFIG_SPIRAM_IGNORE_NOTFOUND` (large WRITE frames grow the request
+  buffer into PSRAM; bootable without PSRAM), and the LittleFS partition
+  enlarged to 1.125 MB (OTA slots trimmed, table fits 4 MB flash) so
+  ~150 KB test uploads fit.
 
 ## 0.3.0
 

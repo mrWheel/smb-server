@@ -17,6 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # smb-server
 
+fileVersion: [1] - 27-11-2026 - 19:54
+
 ESP-IDF component that turns an ESP32 into a guest-accessible SMB2/SMB3 file
 server, exposing an already-mounted ESP-IDF VFS filesystem (LittleFS, FatFS,
 ...) as a network share.

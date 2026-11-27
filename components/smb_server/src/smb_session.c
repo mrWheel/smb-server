@@ -286,6 +286,62 @@ esp_err_t smb_session_release(uint64_t smb_file_id)
   return ESP_OK;
 }
 
+esp_err_t smb_session_set_tree(uint64_t smb_file_id, uint16_t tree_id)
+{
+  SemaphoreHandle_t mutex = smb_session_get_mutex();
+  if (mutex == NULL || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return ESP_ERR_NO_MEM;
+  }
+
+  smb_session_handle_t *handle = smb_session_find_locked(smb_file_id);
+  if (handle != NULL)
+  {
+    handle->tree_id = tree_id;
+  }
+
+  xSemaphoreGive(mutex);
+  return handle != NULL ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+void smb_session_release_by_tree(int owner_socket, uint16_t tree_id)
+{
+  SemaphoreHandle_t mutex = smb_session_get_mutex();
+  if (mutex == NULL || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
+
+  for (size_t index = 0; index < SMB_SERVER_HANDLE_COUNT; index++)
+  {
+    smb_session_handle_t *handle = &s_handles[index];
+    if (!handle->in_use || handle->owner_socket != owner_socket ||
+        handle->tree_id != tree_id)
+    {
+      continue;
+    }
+
+    if (handle->is_directory)
+    {
+      if (handle->dir != NULL)
+      {
+        closedir((DIR *)handle->dir);
+      }
+    }
+    else if (handle->fd >= 0)
+    {
+      close(handle->fd);
+    }
+
+    free(handle->pipe_response);
+
+    memset(handle, 0, sizeof(*handle));
+    handle->fd = -1;
+  }
+
+  xSemaphoreGive(mutex);
+}
+
 void smb_session_release_by_socket(int owner_socket)
 {
   SemaphoreHandle_t mutex = smb_session_get_mutex();

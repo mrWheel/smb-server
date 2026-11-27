@@ -1,5 +1,5 @@
 <!--
- fileVersion: [1] 19-11-2026 - 13:25
+ fileVersion: [2] 27-11-2026 - 20:20
 
  PUBLISHING.md - how to publish a component to the ESP Component Registry.
  Copyright (C) 2026 Willem Aandewiel (mrWheel)
@@ -56,5 +56,41 @@ idf.py add-dependency "mrWheel/smb_server^0.3.0"
 
 Use the actual namespace and release version. Keep Registry credentials
 outside the project and its archives.
+
+## Post-release smoke test (before announcing the release)
+
+Verify the **packed archive**, not just the checkout. The example inside the
+archive resolves the component through `override_path`, whose build name is
+the folder name — so unpack the archive into a throwaway project as
+`components/smb_server` (folder MUST be named `smb_server`):
+
+```sh
+mkdir -p /tmp/smb_smoke/components/smb_server
+tar -xzf components/smb_server/dist/smb_server_<version>.tgz \
+  -C /tmp/smb_smoke/components/smb_server
+idf.py -C /tmp/smb_smoke/components/smb_server/examples/basic set-target esp32s3
+idf.py -C /tmp/smb_smoke/components/smb_server/examples/basic flash
+```
+
+The board needs PSRAM enabled for large WRITE frames (the example's
+`sdkconfig.defaults` sets octal 80 MHz PSRAM with
+`CONFIG_SPIRAM_IGNORE_NOTFOUND`); the boot log must show the PSRAM chip
+(`octal_psram: vendor id`). Then mount the share from macOS and run the
+acceptance matrix:
+
+```sh
+mount_smbfs //guest@<device-ip>/ESP32 /tmp/smbtest
+cp 150k.bin /tmp/smbtest/cp.bin;   echo $?   # must be 0
+cmp 150k.bin /tmp/smbtest/cp.bin            # must be identical
+cat 150k.bin > /tmp/smbtest/cat.bin; echo $? # must be 0 (regression guard)
+cmp 150k.bin /tmp/smbtest/cat.bin
+rm /tmp/smbtest/cp.bin /tmp/smbtest/cat.bin
+```
+
+The serial log during the uploads must contain no
+`Failed to grow request buffer` line (that is the PSRAM request-buffer
+growth working). Consumers pinning the component (e.g. lastDSMRlogger's
+`main/idf_component.yml`) replace any `override_path` block with the plain
+registry pin (`mrwheel/smb_server: ^<version>`) once the smoke test passes.
 
 [Espressif publishing documentation](https://docs.espressif.com/projects/idf-component-manager/en/latest/publish/how_to_upload_component.html)
