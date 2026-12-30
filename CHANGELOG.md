@@ -17,7 +17,31 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Changelog
 
-fileVersion: [6] - 27-11-2026 - 19:54
+fileVersion: [7] - 07-12-2026 - 23:10
+
+## [0.4.0] - 30-12-2026
+
+- Opening a directory without saying it is one no longer fails (`cp -R`).
+- Files and folders can be renamed and moved (`FileRenameInformation`), also
+  from a hidden temporary file to a normal name.
+- A directory listing that does not fit in one answer no longer drops the
+  entry at the boundary.
+- New `discard_hidden_files` setting (default off): names with a leading dot
+  are accepted from the client and never written to the filesystem. They live
+  in RAM (PSRAM first; 16 entries of at most 64 KiB, oldest dropped first) so
+  that they behave like files: macOS reopens, lists and renames them. Existing ones
+  on the filesystem can still be read and deleted.
+
+## [0.3.2] - 07-12-2026
+
+- `smb_server`: fixed the `Failed to allocate client buffers` connection
+  drop — the two initial 8 KB client buffers used plain `malloc()`, which
+  only allocates within internal RAM, and on a busy device no contiguous
+  8 KB internal block is guaranteed next to Wi-Fi, lwIP and the web
+  stacks, so SMB clients were dropped right after connecting. The buffers
+  now come from PSRAM first with an internal fallback (the same strategy
+  as the grown request buffers); sockets copy through lwIP pbufs, so
+  PSRAM buffers are safe.
 
 ## [0.3.1] - 27-11-2026
 

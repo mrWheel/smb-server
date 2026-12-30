@@ -134,6 +134,7 @@ esp_err_t smb_server_start(const smb_server_config_t *config)
   g_smb_server_state.config.read_only = config->read_only;
   g_smb_server_state.config.max_clients = config->max_clients;
   g_smb_server_state.config.port = config->port;
+  g_smb_server_state.config.discard_hidden_files = config->discard_hidden_files;
   g_smb_server_state.stop_requested = false;
 
   smb_session_reset();

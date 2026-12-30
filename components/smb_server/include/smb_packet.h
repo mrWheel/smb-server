@@ -98,6 +98,7 @@
 #define FilePositionInformation 16
 #define FileAllInformation 18
 #define FileAllocationInformation 19
+#define FileRenameInformation 10
 #define FileDispositionInformation 13
 #define FileEndOfFileInformation 20
 #define FileStreamInformation 22

@@ -4,6 +4,7 @@ idf_component_register(
     "src/smb_protocol.c"
     "src/smb_packet.c"
     "src/smb_path.c"
+    "src/smb_hidden.c"
     "src/smb_vfs.c"
     "src/smb_session.c"
   INCLUDE_DIRS

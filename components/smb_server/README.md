@@ -81,6 +81,7 @@ smb_server_config_t config = SMB_SERVER_DEFAULT_CONFIG();
 config.share_name = "ESP32";
 config.mount_point = "/littlefs";
 config.read_only = false;
+config.discard_hidden_files = true;  // never store .DS_Store, ._name, ...
 ESP_ERROR_CHECK(smb_server_start(&config));
 ```
 

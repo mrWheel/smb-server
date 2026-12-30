@@ -184,6 +184,32 @@ esp_err_t smb_session_allocate_directory(
   return ESP_ERR_NO_MEM;
 }
 
+esp_err_t smb_session_allocate_discard(
+  int owner_socket,
+  const char *path,
+  bool is_directory,
+  uint64_t *smb_file_id)
+{
+  //-- A pipe handle is the plain "nothing behind it" slot.
+  esp_err_t result = smb_session_allocate_pipe(owner_socket, smb_file_id);
+  smb_session_handle_t *handle = NULL;
+
+  if (result == ESP_OK)
+  {
+    result = smb_session_lookup(*smb_file_id, &handle);
+  }
+
+  if (result == ESP_OK)
+  {
+    handle->is_pipe = false;
+    handle->is_directory = is_directory;
+    handle->discard = true;
+    strlcpy(handle->path, path, sizeof(handle->path));
+  }
+
+  return result;
+}
+
 esp_err_t smb_session_allocate_pipe(int owner_socket, uint64_t *smb_file_id)
 {
   if (smb_file_id == NULL)
