@@ -7,8 +7,12 @@
 //-- here: a small set, the least recently used one making room, never on the
 //-- filesystem. Data past the per-file limit is counted but not kept.
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -257,4 +261,120 @@ size_t smb_hidden_read(const char *path, uint64_t offset, void *data, size_t len
 
   xSemaphoreGive(s_mutex);
   return count;
+}
+
+void smb_hidden_rename(const char *old_path, const char *new_path)
+{
+  if (strcmp(old_path, new_path) == 0)
+  {
+    return;
+  }
+
+  smb_hidden_remove(new_path);
+
+  if (!smb_hidden_lock())
+  {
+    return;
+  }
+
+  smb_hidden_entry_t *entry = smb_hidden_find_locked(old_path);
+
+  if (entry != NULL)
+  {
+    strlcpy(entry->path, new_path, sizeof(entry->path));
+  }
+
+  xSemaphoreGive(s_mutex);
+}
+
+int smb_hidden_materialize(const char *hidden_path, const char *target_path)
+{
+  char temporary[SMB_SERVER_PATH_MAX];
+  uint8_t block[256];
+  int result = 0;
+
+  if (snprintf(temporary, sizeof(temporary), "%s~smb", target_path) >= (int)sizeof(temporary))
+  {
+    return ENAMETOOLONG;
+  }
+
+  if (!smb_hidden_lock())
+  {
+    return ENOMEM;
+  }
+
+  smb_hidden_entry_t *entry = smb_hidden_find_locked(hidden_path);
+  size_t size = (entry != NULL) ? entry->size : 0;
+  bool complete = (entry != NULL) && (entry->size <= entry->capacity);
+  xSemaphoreGive(s_mutex);
+
+  if (!complete && size != 0)
+  {
+    return EFBIG;
+  }
+
+  int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+
+  if (fd < 0)
+  {
+    return errno;
+  }
+
+  for (size_t offset = 0; offset < size && result == 0;)
+  {
+    size_t count = smb_hidden_read(hidden_path, offset, block, sizeof(block));
+
+    if (count == 0 || write(fd, block, count) != (ssize_t)count)
+    {
+      result = (count == 0 || errno == 0) ? EIO : errno;
+    }
+
+    offset += count;
+  }
+
+  if (close(fd) != 0 && result == 0)
+  {
+    result = errno;
+  }
+
+  if (result == 0 && rename(temporary, target_path) != 0)
+  {
+    result = errno;
+  }
+
+  if (result != 0)
+  {
+    unlink(temporary);
+  }
+
+  return result;
+}
+
+bool smb_hidden_child(const char *directory, size_t *index, char *name,
+                      size_t name_size, bool *is_directory, size_t *size)
+{
+  size_t length = strlen(directory);
+  bool found = false;
+
+  if (!smb_hidden_lock())
+  {
+    return false;
+  }
+
+  while (!found && *index < SMB_HIDDEN_COUNT)
+  {
+    const smb_hidden_entry_t *entry = &s_entries[(*index)++];
+
+    if (entry->used && strncmp(entry->path, directory, length) == 0 &&
+        entry->path[length] == '/' && strchr(entry->path + length + 1, '/') == NULL)
+    {
+      strlcpy(name, entry->path + length + 1, name_size);
+      *is_directory = entry->is_directory;
+      *size = entry->size;
+      found = true;
+    }
+  }
+
+  xSemaphoreGive(s_mutex);
+  return found;
 }

@@ -689,9 +689,8 @@ static int smb_protocol_handle_create(
     smb_path_is_hidden(g_smb_server_state.mount_point, path);
   bool virtual_object = false;
 
-  //-- A hidden name that lives in RAM can be opened again. It is not listed,
-  //-- so a client may also create it anew: that simply starts it empty.
-  if (hidden && !exists && disposition != FILE_CREATE)
+  //-- A hidden name that lives in RAM exists as far as the client knows.
+  if (hidden && !exists)
   {
     bool hidden_directory = false;
     size_t hidden_size = 0;
@@ -703,6 +702,12 @@ static int smb_protocol_handle_create(
       create_action = 1;
       smb_protocol_virtual_stat(&st, hidden_directory, hidden_size);
     }
+  }
+
+  //-- A client that does not say which kind it wants may open a directory.
+  if (exists && S_ISDIR(st.st_mode) && (options & FILE_NON_DIRECTORY_FILE) == 0)
+  {
+    directory_requested = true;
   }
 
   if (exists && disposition == FILE_CREATE)
@@ -733,7 +738,6 @@ static int smb_protocol_handle_create(
 
     if (!virtual_object)
     {
-      if (disposition == FILE_CREATE) smb_hidden_remove(path);
       smb_hidden_create(path, is_directory);
       smb_protocol_virtual_stat(&st, is_directory, 0);
     }
@@ -1241,6 +1245,97 @@ static int smb_protocol_handle_query_info(
   return 0;
 }
 
+//-- Moves what a handle has open to the name of a FileRenameInformation
+//-- buffer and returns the status.
+static uint32_t smb_protocol_rename(
+  smb_session_handle_t *handle, const uint8_t *buffer, size_t length)
+{
+  if (length < 20 || handle->is_pipe || buffer == NULL) return STATUS_INVALID_PARAMETER;
+  bool replace = buffer[0] != 0;
+  uint32_t name_length = smb2_get_u32_le(buffer + 16);
+  if (name_length == 0 || name_length > length - 20) return STATUS_INVALID_PARAMETER;
+
+  char smb_name[SMB_SERVER_PATH_MAX];
+  char target[SMB_SERVER_PATH_MAX];
+  if (smb_path_utf16le_to_utf8(buffer + 20, name_length, smb_name, sizeof(smb_name)) != ESP_OK ||
+      smb_path_resolve(g_smb_server_state.mount_point, smb_name, target, sizeof(target)) != ESP_OK)
+    return STATUS_ACCESS_DENIED;
+
+  bool from_ram = smb_protocol_is_virtual(handle);
+  bool to_hidden = g_smb_server_state.config.discard_hidden_files &&
+    smb_path_is_hidden(g_smb_server_state.mount_point, target);
+  struct stat st = {0};
+  bool exists = smb_vfs_stat(target, &st) == 0;
+
+  if (strcmp(handle->path, target) == 0) return STATUS_SUCCESS;
+  if (exists && (!replace || S_ISDIR(st.st_mode))) return STATUS_OBJECT_NAME_COLLISION;
+
+  if (to_hidden)
+  {
+    //-- Moving something stored to a hidden name would store that name.
+    if (!from_ram) return STATUS_ACCESS_DENIED;
+    smb_hidden_rename(handle->path, target);
+  }
+  else if (from_ram && handle->is_directory)
+  {
+    if (smb_vfs_mkdir(target, 0777) != 0) return smb_protocol_status_from_errno(errno);
+    DIR *directory = opendir(target);
+    if (directory == NULL) return smb_protocol_status_from_errno(errno);
+    smb_hidden_remove(handle->path);
+    handle->dir = directory;
+    handle->discard = false;
+  }
+  else if (from_ram)
+  {
+    int result = smb_hidden_materialize(handle->path, target);
+    if (result != 0) return result == EFBIG ? STATUS_DISK_FULL : smb_protocol_status_from_errno(result);
+    smb_hidden_remove(handle->path);
+    handle->fd = smb_vfs_open(target, O_RDWR, 0666);
+    handle->discard = false;
+  }
+  else
+  {
+    //-- The filesystem refuses to rename what is open.
+    if (handle->is_directory)
+    {
+      if (handle->dir != NULL) closedir((DIR *)handle->dir);
+      handle->dir = NULL;
+    }
+    else if (handle->fd >= 0)
+    {
+      smb_vfs_close(handle->fd);
+      handle->fd = -1;
+    }
+
+    int result = smb_vfs_rename(handle->path, target);
+    int error = errno;
+    const char *now = (result == 0) ? target : handle->path;
+
+    if (handle->is_directory)
+      handle->dir = opendir(now);
+    else
+      handle->fd = smb_vfs_open(now, g_smb_server_state.config.read_only ? O_RDONLY : O_RDWR, 0666);
+
+    if (result != 0) return smb_protocol_status_from_errno(error);
+    handle->discard = false;
+  }
+
+  char parent[SMB_SERVER_PATH_MAX];
+  const char *leaf = NULL;
+  if (!from_ram)
+  {
+    smb_protocol_split_parent_and_name(handle->path, parent, sizeof(parent), &leaf);
+    smb_protocol_notify_fire(parent, FILE_ACTION_RENAMED_OLD_NAME, leaf);
+  }
+  strlcpy(handle->path, target, sizeof(handle->path));
+  if (!to_hidden)
+  {
+    smb_protocol_split_parent_and_name(target, parent, sizeof(parent), &leaf);
+    smb_protocol_notify_fire(parent, from_ram ? FILE_ACTION_ADDED : FILE_ACTION_RENAMED_NEW_NAME, leaf);
+  }
+  return STATUS_SUCCESS;
+}
+
 static int smb_protocol_handle_set_info(
   smb_protocol_context_t *ctx, const uint8_t *request, size_t request_length,
   uint8_t *response, size_t response_capacity, size_t *response_length)
@@ -1262,6 +1357,12 @@ static int smb_protocol_handle_set_info(
   if (req->info_type != SMB2_0_INFO_FILE)
   {
     status = STATUS_NOT_SUPPORTED;
+  }
+  else if (req->file_info_class == FileRenameInformation)
+  {
+    status = g_smb_server_state.config.read_only
+      ? STATUS_ACCESS_DENIED
+      : smb_protocol_rename(handle, buffer, buffer_length);
   }
   else if (req->file_info_class == FileDispositionInformation)
   {
@@ -1449,12 +1550,11 @@ static int smb_protocol_handle_query_directory(
   #define SL_RESTART_SCAN 0x01
   #define SL_RETURN_SINGLE_ENTRY 0x02
 
-  //-- A never-stored directory holds nothing.
-  if (smb_protocol_is_virtual(handle))
-    return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_NO_MORE_FILES, 0, response_length);
-
   if ((flags & SL_RESTART_SCAN) != 0)
-    rewinddir((DIR *)handle->dir);
+  {
+    handle->hidden_index = 0;
+    if (handle->dir != NULL) rewinddir((DIR *)handle->dir);
+  }
 
   bool single_entry_only = (flags & SL_RETURN_SINGLE_ENTRY) != 0;
 
@@ -1495,14 +1595,33 @@ static int smb_protocol_handle_query_directory(
   size_t prev_entry_offset = (size_t)-1;
   size_t prev_entry_aligned_size = 0;
 
-  while ((entry = readdir((DIR *)handle->dir)) != NULL && buffer_used < buffer_size)
+  //-- First what the filesystem holds, then the hidden files kept in RAM.
+  while (buffer_used < buffer_size)
   {
-    ESP_LOGI(TAG, "QUERY_DIRECTORY: readdir -> '%s'", entry->d_name);
-    size_t name_len = strlen(entry->d_name);
+    DIR *directory = (DIR *)handle->dir;
+    long position = directory != NULL ? telldir(directory) : 0;
+    size_t hidden_position = handle->hidden_index;
+    char hidden_name[128];
+    bool hidden_is_directory = false;
+    size_t hidden_size = 0;
+    const char *name = NULL;
+
+    entry = directory != NULL ? readdir(directory) : NULL;
+    if (entry != NULL)
+      name = entry->d_name;
+    else if (g_smb_server_state.config.discard_hidden_files &&
+             smb_hidden_child(handle->path, &handle->hidden_index, hidden_name,
+                              sizeof(hidden_name), &hidden_is_directory, &hidden_size))
+      name = hidden_name;
+    else
+      break;
+
+    ESP_LOGI(TAG, "QUERY_DIRECTORY: entry '%s'", name);
+    size_t name_len = strlen(name);
     if (name_len > 127)
       continue;
 
-    if (!match_all && !smb_protocol_wildcard_match(search_pattern, search_pattern_len, entry->d_name))
+    if (!match_all && !smb_protocol_wildcard_match(search_pattern, search_pattern_len, name))
       continue;
 
     //-- Calculate UTF-16LE length (2 bytes per ASCII char + 2 for null)
@@ -1511,7 +1630,12 @@ static int smb_protocol_handle_query_directory(
     size_t next_entry_aligned = (entry_size + 7) & ~7;
 
     if (buffer_used + next_entry_aligned > buffer_size)
+    {
+      //-- Keep it for the next request.
+      if (entry != NULL) seekdir(directory, position);
+      handle->hidden_index = hidden_position;
       break;
+    }
 
     //-- Get file stat
     char entry_path[256];
@@ -1520,11 +1644,15 @@ static int smb_protocol_handle_query_directory(
       continue;
     memcpy(entry_path, handle->path, path_len);
     entry_path[path_len] = '/';
-    memcpy(entry_path + path_len + 1, entry->d_name, name_len);
+    memcpy(entry_path + path_len + 1, name, name_len);
     entry_path[path_len + 1 + name_len] = 0;
 
     struct stat st = {0};
-    if (smb_vfs_stat(entry_path, &st) != 0)
+    if (entry == NULL)
+    {
+      smb_protocol_virtual_stat(&st, hidden_is_directory, hidden_size);
+    }
+    else if (smb_vfs_stat(entry_path, &st) != 0)
     {
       ESP_LOGW(TAG, "QUERY_DIRECTORY: stat('%s') failed: %d", entry_path, errno);
       continue;
@@ -1567,7 +1695,7 @@ static int smb_protocol_handle_query_directory(
     uint8_t *fname_ptr = entry_ptr + 104;
     for (size_t i = 0; i < name_len; i++)
     {
-      fname_ptr[i * 2] = entry->d_name[i];
+      fname_ptr[i * 2] = name[i];
       fname_ptr[i * 2 + 1] = 0;
     }
     fname_ptr[name_len * 2] = 0;

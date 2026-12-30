@@ -21,10 +21,15 @@ fileVersion: [7] - 07-12-2026 - 23:10
 
 ## [0.4.0] - 30-12-2026
 
+- Opening a directory without saying it is one no longer fails (`cp -R`).
+- Files and folders can be renamed and moved (`FileRenameInformation`), also
+  from a hidden temporary file to a normal name.
+- A directory listing that does not fit in one answer no longer drops the
+  entry at the boundary.
 - New `discard_hidden_files` setting (default off): names with a leading dot
   are accepted from the client and never written to the filesystem. They live
   in RAM (PSRAM first; 16 entries of at most 64 KiB, oldest dropped first) so
-  that macOS can reopen its `._` files, and they are not listed. Existing ones
+  that they behave like files: macOS reopens, lists and renames them. Existing ones
   on the filesystem can still be read and deleted.
 
 ## [0.3.2] - 07-12-2026

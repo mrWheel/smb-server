@@ -33,7 +33,7 @@
 #define SMB_SERVER_HANDLE_COUNT 24
 //-- Hidden files kept in RAM, and the bytes kept of each.
 #define SMB_HIDDEN_COUNT 16
-#define SMB_HIDDEN_FILE_MAX 65536
+#define SMB_HIDDEN_FILE_MAX 262144
 
 typedef struct
 {
@@ -54,6 +54,7 @@ typedef struct
   bool discard;              //-- hidden name: writes are accepted and dropped
   int fd;
   void *dir;
+  size_t hidden_index;       //-- position of a listing among the RAM files
   uint64_t smb_file_id;
   int owner_socket;          //-- connection that opened this handle; scopes release_by_socket()
   uint16_t tree_id;          //-- tree the handle was opened on; scopes release_by_tree()
@@ -83,6 +84,13 @@ esp_err_t smb_path_resolve(
 //-- True when a segment of path below mount_point starts with a dot.
 bool smb_path_is_hidden(const char *mount_point, const char *path);
 
+//-- Writes a RAM file to the filesystem under a normal name, through a
+//-- temporary one. Returns 0 or an errno value; EFBIG when not all was kept.
+int smb_hidden_materialize(const char *hidden_path, const char *target_path);
+void smb_hidden_rename(const char *old_path, const char *new_path);
+//-- The next RAM file directly inside directory, from *index on.
+bool smb_hidden_child(const char *directory, size_t *index, char *name,
+                      size_t name_size, bool *is_directory, size_t *size);
 bool smb_hidden_find(const char *path, bool *is_directory, size_t *size);
 void smb_hidden_create(const char *path, bool is_directory);
 void smb_hidden_remove(const char *path);

@@ -133,6 +133,8 @@ void app_main(void)
   smb_config.share_name = EXAMPLE_SHARE_NAME;
   smb_config.mount_point = EXAMPLE_MOUNT_POINT;
   smb_config.read_only = false;
+  //-- Keep .DS_Store, ._name and friends off the filesystem.
+  smb_config.discard_hidden_files = true;
 
   ESP_LOGI(TAG, "SMB share: %s", smb_config.share_name);
   ESP_LOGI(
