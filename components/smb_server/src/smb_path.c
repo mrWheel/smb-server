@@ -186,3 +186,16 @@ esp_err_t smb_path_resolve(
 
   return ESP_OK;
 }
+
+bool smb_path_is_hidden(const char *mount_point, const char *path)
+{
+  size_t mount_length = strlen(mount_point);
+
+  if (strncmp(path, mount_point, mount_length) != 0)
+  {
+    return false;
+  }
+
+  //-- A resolved path holds no "." or ".." segments any more.
+  return strstr(path + mount_length, "/.") != NULL;
+}

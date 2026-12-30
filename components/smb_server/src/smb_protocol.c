@@ -580,6 +580,31 @@ static size_t smb_protocol_append_mxac_context(uint8_t *body, size_t body_offset
   return 32;
 }
 
+//-- A handle whose name is hidden and was never stored.
+static bool smb_protocol_is_virtual(const smb_session_handle_t *handle)
+{
+  return handle->discard && handle->fd < 0 && handle->dir == NULL;
+}
+
+//-- The attributes of a never-stored object.
+static void smb_protocol_virtual_stat(struct stat *st, bool is_directory, uint64_t size)
+{
+  memset(st, 0, sizeof(*st));
+  st->st_mode = is_directory ? (S_IFDIR | 0777) : (S_IFREG | 0666);
+  st->st_size = (off_t)size;
+  st->st_ctime = st->st_atime = st->st_mtime = time(NULL);
+}
+
+//-- The attributes of the RAM object behind a virtual handle.
+static void smb_protocol_hidden_stat(const smb_session_handle_t *handle, struct stat *st)
+{
+  bool is_directory = handle->is_directory;
+  size_t size = 0;
+
+  smb_hidden_find(handle->path, &is_directory, &size);
+  smb_protocol_virtual_stat(st, is_directory, size);
+}
+
 static int smb_protocol_handle_create(
   smb_protocol_context_t *ctx,
   const uint8_t *request,
@@ -660,6 +685,25 @@ static int smb_protocol_handle_create(
   smb_session_handle_t *unused_handle = NULL;
   (void)unused_handle;
   uint64_t smb_file_id = 0;
+  bool hidden = g_smb_server_state.config.discard_hidden_files &&
+    smb_path_is_hidden(g_smb_server_state.mount_point, path);
+  bool virtual_object = false;
+
+  //-- A hidden name that lives in RAM can be opened again. It is not listed,
+  //-- so a client may also create it anew: that simply starts it empty.
+  if (hidden && !exists && disposition != FILE_CREATE)
+  {
+    bool hidden_directory = false;
+    size_t hidden_size = 0;
+
+    if (smb_hidden_find(path, &hidden_directory, &hidden_size))
+    {
+      exists = true;
+      virtual_object = true;
+      create_action = 1;
+      smb_protocol_virtual_stat(&st, hidden_directory, hidden_size);
+    }
+  }
 
   if (exists && disposition == FILE_CREATE)
   {
@@ -682,6 +726,30 @@ static int smb_protocol_handle_create(
             disposition == FILE_SUPERSEDE || disposition == FILE_CREATE))
   {
     status = STATUS_ACCESS_DENIED;
+  }
+  else if (hidden && (virtual_object || !exists))
+  {
+    bool is_directory = virtual_object ? S_ISDIR(st.st_mode) : directory_requested;
+
+    if (!virtual_object)
+    {
+      if (disposition == FILE_CREATE) smb_hidden_remove(path);
+      smb_hidden_create(path, is_directory);
+      smb_protocol_virtual_stat(&st, is_directory, 0);
+    }
+    else if (!is_directory && (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF ||
+                               disposition == FILE_SUPERSEDE))
+    {
+      smb_hidden_resize(path, 0);
+      smb_protocol_virtual_stat(&st, false, 0);
+      create_action = 3;
+    }
+
+    virtual_object = true;
+    if (smb_session_allocate_discard(ctx->socket, path, is_directory, &smb_file_id) != ESP_OK)
+    {
+      status = STATUS_INSUFFICIENT_RESOURCES;
+    }
   }
   else if (directory_requested)
   {
@@ -727,6 +795,11 @@ static int smb_protocol_handle_create(
     {
       flags = (flags & ~O_ACCMODE) | O_RDWR;
     }
+    //-- A hidden file that is already there is never changed, only read.
+    if (hidden)
+    {
+      flags = O_RDONLY;
+    }
 
     int fd = smb_vfs_open(path, flags, 0666);
     if (fd < 0)
@@ -757,6 +830,7 @@ static int smb_protocol_handle_create(
       //-- Remember the owning tree so TREE_DISCONNECT can scope its cleanup
       //-- to that tree only (one TCP connection can carry IPC$ + disk share).
       handle->tree_id = ctx->last_request_header.tree_id;
+      handle->discard = hidden;
       if (options & FILE_DELETE_ON_CLOSE)
       {
         handle->delete_pending = true;
@@ -764,7 +838,7 @@ static int smb_protocol_handle_create(
     }
   }
 
-  if (create_action == 2)
+  if (create_action == 2 && !virtual_object)
   {
     char parent[SMB_SERVER_PATH_MAX];
     const char *leaf = NULL;
@@ -813,8 +887,18 @@ static int smb_protocol_handle_close(
     //-- Capture attributes before releasing the handle; macOS's kernel client
     //-- rejects a CLOSE response with all-zero attributes ("did not return
     //-- close attributes") and logs a "Bad SMB 2/3 Server" kernel error.
-    have_stat = smb_vfs_stat(handle->path, &st) == 0;
-    bool delete_pending = handle->delete_pending;
+    bool virtual_object = smb_protocol_is_virtual(handle);
+    if (virtual_object)
+    {
+      smb_protocol_hidden_stat(handle, &st);
+      have_stat = true;
+      if (handle->delete_pending) smb_hidden_remove(handle->path);
+    }
+    else
+    {
+      have_stat = smb_vfs_stat(handle->path, &st) == 0;
+    }
+    bool delete_pending = handle->delete_pending && !virtual_object;
     bool is_directory = handle->is_directory;
     char path[SMB_SERVER_PATH_MAX];
     strlcpy(path, handle->path, sizeof(path));
@@ -891,7 +975,9 @@ static int smb_protocol_handle_read(
   size_t capacity = response_capacity - SMB2_HEADER_SIZE - 16;
   size_t length = requested < capacity ? requested : capacity;
   uint64_t offset = smb2_get_u64_le((const uint8_t *)&req->offset);
-  ssize_t read_length = smb_vfs_pread(handle->fd, response + SMB2_HEADER_SIZE + 16, length, (off_t)offset);
+  ssize_t read_length = smb_protocol_is_virtual(handle)
+    ? (ssize_t)smb_hidden_read(handle->path, offset, response + SMB2_HEADER_SIZE + 16, length)
+    : smb_vfs_pread(handle->fd, response + SMB2_HEADER_SIZE + 16, length, (off_t)offset);
   if (read_length < 0)
     return smb_protocol_build_header_response(ctx, response, response_capacity, smb_protocol_status_from_errno(errno), 0, response_length);
   if (read_length == 0)
@@ -928,7 +1014,17 @@ static int smb_protocol_handle_write(
   }
   if (g_smb_server_state.config.read_only) return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_ACCESS_DENIED, 0, response_length);
   if (handle->is_directory || handle->is_pipe) return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_FILE_IS_A_DIRECTORY, 0, response_length);
-  ssize_t written = smb_vfs_pwrite(handle->fd, data, data_length, (off_t)smb2_get_u64_le((const uint8_t *)&req->offset));
+  ssize_t written;
+  if (handle->discard)
+  {
+    if (smb_protocol_is_virtual(handle))
+      smb_hidden_write(handle->path, smb2_get_u64_le((const uint8_t *)&req->offset), data, data_length);
+    written = (ssize_t)data_length;
+  }
+  else
+  {
+    written = smb_vfs_pwrite(handle->fd, data, data_length, (off_t)smb2_get_u64_le((const uint8_t *)&req->offset));
+  }
   ESP_LOGI(TAG, "WRITE: path='%s' offset=%llu length=%lu written=%d",
     handle->path,
     (unsigned long long)smb2_get_u64_le((const uint8_t *)&req->offset),
@@ -1124,7 +1220,9 @@ static int smb_protocol_handle_query_info(
   if (smb_session_lookup(smb_protocol_get_file_id(req->file_id), &handle) != ESP_OK)
     return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_INVALID_PARAMETER, 0, response_length);
   struct stat st = {0};
-  if (smb_vfs_stat(handle->path, &st) != 0)
+  if (smb_protocol_is_virtual(handle))
+    smb_protocol_hidden_stat(handle, &st);
+  else if (smb_vfs_stat(handle->path, &st) != 0)
     return smb_protocol_build_header_response(ctx, response, response_capacity, smb_protocol_status_from_errno(errno), 0, response_length);
   uint32_t requested = smb2_get_u32_le((const uint8_t *)&req->output_buffer_length);
   size_t capacity = response_capacity - SMB2_HEADER_SIZE - 8;
@@ -1176,6 +1274,11 @@ static int smb_protocol_handle_set_info(
   {
     if (g_smb_server_state.config.read_only || handle->is_directory || handle->is_pipe || buffer == NULL || buffer_length < 8)
       status = STATUS_ACCESS_DENIED;
+    else if (handle->discard)
+    {
+      if (smb_protocol_is_virtual(handle))
+        smb_hidden_resize(handle->path, (size_t)smb2_get_u64_le(buffer));
+    }
     else if (smb_vfs_ftruncate(handle->fd, (off_t)smb2_get_u64_le(buffer)) != 0)
       status = smb_protocol_status_from_errno(errno);
   }
@@ -1345,6 +1448,10 @@ static int smb_protocol_handle_query_directory(
   //-- SMB2 QUERY_DIRECTORY flags (MS-SMB2 2.2.33)
   #define SL_RESTART_SCAN 0x01
   #define SL_RETURN_SINGLE_ENTRY 0x02
+
+  //-- A never-stored directory holds nothing.
+  if (smb_protocol_is_virtual(handle))
+    return smb_protocol_build_header_response(ctx, response, response_capacity, STATUS_NO_MORE_FILES, 0, response_length);
 
   if ((flags & SL_RESTART_SCAN) != 0)
     rewinddir((DIR *)handle->dir);

@@ -19,6 +19,14 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 fileVersion: [7] - 07-12-2026 - 23:10
 
+## [0.4.0] - 30-12-2026
+
+- New `discard_hidden_files` setting (default off): names with a leading dot
+  are accepted from the client and never written to the filesystem. They live
+  in RAM (PSRAM first; 16 entries of at most 64 KiB, oldest dropped first) so
+  that macOS can reopen its `._` files, and they are not listed. Existing ones
+  on the filesystem can still be read and deleted.
+
 ## [0.3.2] - 07-12-2026
 
 - Fixed the `Failed to allocate client buffers` connection drop: the two

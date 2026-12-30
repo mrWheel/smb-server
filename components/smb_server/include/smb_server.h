@@ -33,6 +33,10 @@ typedef struct
   bool read_only;
   size_t max_clients;
   uint16_t port;
+  //-- Never store anything named with a leading dot (.DS_Store, ._name,
+  //-- .Trashes): the client is answered as if it was written, nothing
+  //-- reaches the filesystem. Existing ones can still be read and deleted.
+  bool discard_hidden_files;
 } smb_server_config_t;
 
 #define SMB_SERVER_DEFAULT_CONFIG() \
@@ -41,7 +45,8 @@ typedef struct
     .mount_point = NULL, \
     .read_only = false, \
     .max_clients = CONFIG_SMB_SERVER_MAX_CLIENTS, \
-    .port = CONFIG_SMB_SERVER_PORT \
+    .port = CONFIG_SMB_SERVER_PORT, \
+    .discard_hidden_files = false \
   }
 
 esp_err_t smb_server_start(const smb_server_config_t *config);
