@@ -2616,8 +2616,9 @@ static void smb_protocol_log_frame_prefix(const uint8_t *data, size_t length)
 //-- survives, so growing a healthy upload used to fail with
 //-- "Failed to grow request buffer". Grown buffers therefore migrate to
 //-- PSRAM on targets that have one (heap_caps_realloc() moves a malloc'd
-//-- block between heaps); the small initial buffers stay in fast internal
-//-- RAM. Falls back to plain realloc() when PSRAM is absent or exhausted.
+//-- block between heaps); the initial buffers are PSRAM-first as well (see
+//-- smb_protocol_allocate_client_buffer), so a growth normally stays inside
+//-- PSRAM. Falls back to plain realloc() when PSRAM is absent or exhausted.
 //-- Returns the grown pointer, or NULL when no heap can hold the frame -
 //-- the original block stays valid and freeable in that case.
 static uint8_t *smb_protocol_grow_request_buffer(uint8_t *request_buffer, size_t frame_capacity)
@@ -2636,6 +2637,29 @@ static uint8_t *smb_protocol_grow_request_buffer(uint8_t *request_buffer, size_t
   return grown;
 }
 
+//-- One client buffer: PSRAM first, internal RAM as the fallback. The
+//-- internal heap also carries the radio, lwIP and web stacks, so on a busy
+//-- device no contiguous 8 KB internal block is guaranteed anymore; the
+//-- plain malloc() of the two initial buffers used to fail there and drop
+//-- the whole client connection ("Failed to allocate client buffers").
+//-- Sockets copy through lwIP pbufs, so PSRAM buffers are safe here - the
+//-- grown request buffer already lives in PSRAM (see below).
+static uint8_t *smb_protocol_allocate_client_buffer(size_t size)
+{
+  uint8_t *buffer = NULL;
+
+  #if CONFIG_SPIRAM
+  buffer = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  #endif
+
+  if (buffer == NULL)
+  {
+    buffer = (uint8_t *)malloc(size);
+  }
+
+  return buffer;
+}
+
 static void smb_protocol_client_handler(void *arg)
 {
   int client_socket = (intptr_t)arg;
@@ -2646,8 +2670,8 @@ static void smb_protocol_client_handler(void *arg)
 
   //-- Heap-allocated: 2x 8KB on the 6KB task stack caused stack overflow crashes
   #define BUFFER_SIZE 8192
-  uint8_t *request_buffer = malloc(BUFFER_SIZE);
-  uint8_t *response_buffer = malloc(BUFFER_SIZE);
+  uint8_t *request_buffer = smb_protocol_allocate_client_buffer(BUFFER_SIZE);
+  uint8_t *response_buffer = smb_protocol_allocate_client_buffer(BUFFER_SIZE);
   if (request_buffer == NULL || response_buffer == NULL)
   {
     ESP_LOGE(TAG, "Failed to allocate client buffers");

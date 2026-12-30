@@ -17,7 +17,18 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Changelog
 
-fileVersion: [6] - 27-11-2026 - 19:54
+fileVersion: [7] - 07-12-2026 - 23:10
+
+## [0.3.2] - 07-12-2026
+
+- Fixed the `Failed to allocate client buffers` connection drop: the two
+  initial 8 KB client buffers used plain `malloc()`, which can only
+  allocate within internal RAM, and on a busy device no contiguous 8 KB
+  internal block is guaranteed next to Wi-Fi, lwIP and the web stacks —
+  so SMB clients were dropped right after connecting. The buffers now
+  come from PSRAM first with an internal fallback (the same strategy as
+  the grown request buffers); sockets copy through lwIP pbufs, so PSRAM
+  buffers are safe.
 
 ## [0.3.1] - 27-11-2026
 
